@@ -8,6 +8,8 @@ from fastapi.responses import HTMLResponse
 
 app = FastAPI(title="Claims status", debug=True)
 
+HEALTH_VERSION = "1.0.0"
+
 CLAIMS = {
     "CLM-1042": {"id": "CLM-1042", "status": "approved", "type": "water", "amount": 48500},
     "CLM-2201": {"id": "CLM-2201", "status": "investigating", "type": "theft", "amount": 230000},
@@ -21,6 +23,11 @@ for c in CLAIMS.values():
 @app.get("/")
 def root():
     return {"service": "claims-status"}
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "version": HEALTH_VERSION}
 
 
 @app.get("/claims/{claim_id}")
