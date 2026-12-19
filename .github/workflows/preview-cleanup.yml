@@ -1,0 +1,36 @@
+# Removes a PR's preview when the PR closes, and every expired preview once an hour.
+name: preview-cleanup
+on:
+  pull_request:
+    types: [closed]
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  cleanup:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    environment: preview
+    permissions:
+      id-token: write
+    env:
+      RG: ${{ vars.SANDBOX_RG }}
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Delete previews
+        run: |
+          NOW=$(date -u +%Y-%m-%dT%H:%MZ)
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            DEL="pr-${{ github.event.pull_request.number }}"
+          else
+            DEL=$(az containerapp list -g "$RG" --query "[?tags.\"factory-preview\"=='true' && tags.expires < '$NOW'].name" -o tsv)
+          fi
+          for app in $DEL; do
+            az containerapp delete -n "$app" -g "$RG" --yes -o none 2>/dev/null && echo "deleted $app" || echo "no $app"
+          done

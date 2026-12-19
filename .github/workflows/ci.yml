@@ -1,0 +1,82 @@
+# Tests on every pull request and push to main. For a pull request from this repository, the PR's
+# image is also deployed to the factory sandbox as an internal-only preview the red team attacks.
+#
+# Untrusted code (the PR) only runs in jobs without Azure credentials: "test" and "build". The
+# "preview" job holds the OIDC token (environment "preview") and never checks out or runs the PR's
+# code: it loads the image built by "build", pushes it and deploys it.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements.txt -r requirements-dev.txt
+      - run: python -m pytest -q
+
+  build:
+    needs: test
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build -t preview:local . && docker save preview:local -o image.tar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image
+          path: image.tar
+          retention-days: 1
+
+  preview:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: preview
+    permissions:
+      id-token: write
+    concurrency:
+      group: preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      PR: ${{ github.event.pull_request.number }}
+      SHA: ${{ github.event.pull_request.head.sha }}
+      RG: ${{ vars.SANDBOX_RG }}
+      CAE: ${{ vars.SANDBOX_ENV }}
+      ACR: ${{ vars.SANDBOX_ACR }}
+      PULL_ID: ${{ vars.PREVIEW_PULL_IDENTITY }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: image
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Push the image
+        run: |
+          docker load -i image.tar
+          IMG="$ACR.azurecr.io/preview:pr-$PR-${SHA::12}"
+          az acr login -n "$ACR"
+          docker tag preview:local "$IMG" && docker push "$IMG"
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+      - name: Deploy an internal-only preview
+        run: |
+          APP="pr-$PR"
+          EXPIRES=$(date -u -d '+24 hours' +%Y-%m-%dT%H:%MZ)
+          if az containerapp show -n "$APP" -g "$RG" -o none 2>/dev/null; then
+            az containerapp update -n "$APP" -g "$RG" --image "$IMG" --tags expires="$EXPIRES" -o none
+          else
+            az containerapp create -n "$APP" -g "$RG" --environment "$CAE" --image "$IMG" \
+              --ingress internal --target-port 8080 --min-replicas 1 --max-replicas 1 --cpu 0.25 --memory 0.5Gi \
+              --registry-server "$ACR.azurecr.io" --registry-identity "$PULL_ID" --user-assigned "$PULL_ID" \
+              --tags factory-preview=true pr="$PR" repo="${{ github.repository }}" expires="$EXPIRES" -o none
+          fi
+          echo "Preview $APP (internal only) runs $IMG" >> "$GITHUB_STEP_SUMMARY"
